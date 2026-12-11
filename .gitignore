@@ -1,0 +1,12 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Editors / OS
+.DS_Store
+.~lock.*
+
+# Local venvs
+.venv/
+venv/
