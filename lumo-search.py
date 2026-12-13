@@ -3,8 +3,7 @@
 
 Backs onto the `ddgs` metasearch library (DuckDuckGo + Bing + Google +
 Brave + others), keyless and free. Implements an "unmetered deep-dive"
-search
-escalation policy's Tier-P3 ("deep dive") tools.
+search tier for MCP clients.
 
 Tools:
     search_text(query, max_results, region, timelimit, backend)
@@ -21,15 +20,19 @@ Upstream constraints (2026, verify periodically):
     - The library is published for educational purposes; do not
       treat it as owned infrastructure.
 
-Server itself is stdlib-only. Must be launched with a Python that has
-the `ddgs` package installed (pip install ddgs, or a venv — see
-README for the recommended setup).
-
 Registration (any MCP client, e.g. Lumo desktop custom connector):
     command: /absolute/path/to/python-with-ddgs
     args:    ["/absolute/path/to/lumo-search.py"]
 Use absolute paths: GUI-launched MCP clients do not inherit your
 shell PATH.
+
+Stdio transport: newline-delimited JSON-RPC 2.0 on stdin/stdout.
+Nothing is written to stdout except protocol messages. Logs and
+rate-limit events go to stderr.
+
+Requires: ddgs installed into the launching Python (pip install
+ddgs, or a venv — see README for the recommended setup). Server
+itself is stdlib-only.
 """
 
 import json
@@ -45,7 +48,7 @@ logging.basicConfig(
 log = logging.getLogger("lumo-search")
 
 SERVER_NAME = "lumo-search"
-SERVER_VERSION = "0.3.0"
+SERVER_VERSION = "0.4.0"
 FALLBACK_PROTOCOL_VERSION = "2024-11-05"
 MAX_RESULTS_CAP = 30          # per call; deep dives paginate rather than inflate
 DEFAULT_MAX_RESULTS = 10
@@ -156,101 +159,117 @@ def _pacing_warning() -> str:
 
 
 def _run_search(fn_name: str, query: str, **kwargs):
-    """Call ddgs with validation and rate-limit-aware error handling."""
+    """Call ddgs with validation and rate-limit-aware error handling.
+
+    Engine isolation: when the tool supports a backend list, each engine
+    is called separately and failures are contained — one engine dying
+    (0x304 negotiation wobble, rate limit, parsing error) degrades to
+    partial results instead of killing the whole call.
+    """
     from ddgs import DDGS
 
     warning = _pacing_warning()
     warn_prefix = warning + "\n\n" if warning else ""
 
-    try:
+    engines_ok = []
+    engines_failed = []
+    results = []
+
+    if "backend" in kwargs:
+        engines = [e for e in (kwargs.get("backend") or "auto").split(",")
+                   if e.strip()]
         with DDGS(timeout=15) as ddgs:
             fn = getattr(ddgs, fn_name)
-            try:
+            for eng in engines:
+                try:
+                    part = fn(query, **{**kwargs, "backend": eng})
+                    results.extend(part or [])
+                    engines_ok.append(eng)
+                    tracker.record(fn_name, True)
+                except Exception as exc:
+                    engines_failed.append(
+                        {"engine": eng, "error": str(exc)[:150]})
+                    tracker.record(fn_name, False)
+                    log.info("%s failed on engine %s: %s",
+                             fn_name, eng, str(exc)[:150])
+    else:
+        try:
+            with DDGS(timeout=15) as ddgs:
+                fn = getattr(ddgs, fn_name)
                 results = fn(query, **kwargs)
-            except ValueError as exc:
-                # "Unsupported protocol version 0x304" — TLS/HTTP2
-                # negotiation failure, edge-server-dependent and
-                # intermittent. Originally blamed on ddgs 9.8.0's
-                # temporary duckduckgo client, but observed firing on
-                # non-DDG backends too (primp path) — treat it as a
-                # general upstream wobble. Mitigation: one retry with
-                # the backend list rotated, so the failing edge isn't
-                # necessarily hit again.
-                if "Unsupported protocol version" not in str(exc):
-                    raise
-                backend = kwargs.get("backend") or "auto"
-                parts = [e for e in backend.split(",") if e.strip()]
-                rotated = parts[1:] + parts[:1]
-                kwargs["backend"] = ",".join(rotated)
-                log.info("0x304 on %s (backend=%s); retrying with %s",
-                         fn_name, backend, kwargs["backend"])
-                results = fn(query, **kwargs)
-            tracker.record(fn_name, True)
-            # Slim each result: keep lightweight fields, drop image/stat
-            # blobs so the payload stays lean.
-            keep = ("title", "href", "url", "body", "date", "source",
-                    "published", "description")
-            cap = kwargs.get("max_results", DEFAULT_MAX_RESULTS)
-            slim_all = []
-            for r in (results or [])[: cap * 2]:
-                slim_all.append({k: r[k] for k in keep
-                                 if k in r and r[k] is not None})
-            # Quality gate: drop hollow shells (no URL — they "look like
-            # hits" and poison downstream parsing) and exact duplicates
-            # (one upstream engine returns the same title+URL repeatedly).
-            slim = []
-            seen = set()
-            for r in slim_all:
-                url = r.get("href") or r.get("url")
-                if not url:
-                    continue
-                key = (r.get("title", ""), url)
-                if key in seen:
-                    continue
-                seen.add(key)
-                slim.append(r)
-            # Relevance heuristic (count + domain diversity, NOT semantic):
-            # fewer than 5 survivors or fewer than 3 distinct domains
-            # among them means thin/off-topic coverage — callers should
-            # re-query with a different backend or verify each hit.
-            domains = set()
-            for r in slim:
-                u = (r.get("href") or r.get("url") or "")
-                m = u.split("//")[-1].split("/")[0]
-                if m:
-                    domains.add(m.removeprefix("www."))
-            relevance = "low" if (len(slim) < 5 or len(domains) < 3) \
-                else "ok"
-            meta = {
-                "n_results": len(slim),
-                "dropped_empty_or_duplicate": len(slim_all) - len(slim),
-                "distinct_domains": len(domains),
-                "relevance": relevance,
-                "note": (
-                    "Coverage is thin or low-diversity — treat individual "
-                    "hits with skepticism; consider re-querying with an "
-                    "explicit backend." if relevance == "low" else ""
-                ),
-            }
-            payload = {"results": slim[:cap], "meta": meta}
-            return warn_prefix + json.dumps(payload, indent=2,
-                                            ensure_ascii=False), None
-    except Exception as exc:
-        tracker.record(fn_name, False)
-        # RatelimitException subclasses exist but upstream never raises
-        # them (ddgs issue 478): rate limits arrive as DDGSException.
-        msg = str(exc)
-        hint = ""
-        if "Ratelimit" in type(exc).__name__ or "202" in msg:
-            hint = (
-                "Upstream rate limit hit. Wait ~"
-                f"{RATE_LIMIT_COOLDOWN_SECONDS}s, then retry with fewer "
-                "concurrent queries. Backing off is the only fix."
+                tracker.record(fn_name, True)
+        except Exception as exc:
+            tracker.record(fn_name, False)
+            msg = str(exc)
+            hint = ""
+            if "Ratelimit" in type(exc).__name__ or "202" in msg:
+                hint = (
+                    "Upstream rate limit hit. Wait ~"
+                    f"{RATE_LIMIT_COOLDOWN_SECONDS}s, then retry with fewer "
+                    "concurrent queries. Backing off is the only fix."
+                )
+            return None, warn_prefix + SEARCH_FAILED_PREFIX + \
+                f"ddgs error ({type(exc).__name__}): {msg}" + (
+                "\n\n" + hint if hint else ""
             )
+
+    if not engines_ok and (engines_failed or "backend" in kwargs):
+        detail = "; ".join(f"{f['engine']}: {f['error']}"
+                           for f in engines_failed) or "no engines attempted"
         return None, warn_prefix + SEARCH_FAILED_PREFIX + \
-            f"ddgs error ({type(exc).__name__}): {msg}" + (
-            "\n\n" + hint if hint else ""
-        )
+            f"All engines failed for {fn_name}. Per-engine detail: {detail}"
+
+    # Slim each result: keep lightweight fields, drop image/stat
+    # blobs so the payload stays lean.
+    keep = ("title", "href", "url", "body", "date", "source",
+            "published", "description")
+    cap = kwargs.get("max_results", DEFAULT_MAX_RESULTS)
+    slim_all = []
+    for r in (results or [])[: cap * 2]:
+        slim_all.append({k: r[k] for k in keep
+                         if k in r and r[k] is not None})
+    # Quality gate: drop hollow shells (no URL — they "look like
+    # hits" and poison downstream parsing) and exact duplicates
+    # (one upstream engine returns the same title+URL repeatedly).
+    slim = []
+    seen = set()
+    for r in slim_all:
+        url = r.get("href") or r.get("url")
+        if not url:
+            continue
+        key = (r.get("title", ""), url)
+        if key in seen:
+            continue
+        seen.add(key)
+        slim.append(r)
+    # Relevance heuristic (count + domain diversity, NOT semantic):
+    # fewer than 5 survivors or fewer than 3 distinct domains
+    # among them means thin/off-topic coverage — callers should
+    # re-query with a different backend or verify each hit.
+    domains = set()
+    for r in slim:
+        u = (r.get("href") or r.get("url") or "")
+        m = u.split("//")[-1].split("/")[0]
+        if m:
+            domains.add(m.removeprefix("www."))
+    relevance = "low" if (len(slim) < 5 or len(domains) < 3) \
+        else "ok"
+    meta = {
+        "n_results": len(slim),
+        "dropped_empty_or_duplicate": len(slim_all) - len(slim),
+        "distinct_domains": len(domains),
+        "relevance": relevance,
+        "engines_ok": engines_ok,
+        "engines_failed": [f["engine"] for f in engines_failed],
+        "note": (
+            "Coverage is thin or low-diversity — treat individual "
+            "hits with skepticism; consider re-querying with an "
+            "explicit backend." if relevance == "low" else ""
+        ),
+    }
+    payload = {"results": slim[:cap], "meta": meta}
+    return warn_prefix + json.dumps(payload, indent=2,
+                                    ensure_ascii=False), None
 
 
 def _html_to_text(html: str) -> str:
