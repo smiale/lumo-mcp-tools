@@ -100,14 +100,40 @@ Try one real search in the client to confirm end-to-end behavior.
 ### lumo-search
 - `search_text(query, max_results, region, timelimit, backend)` — web
   search. Regions: wt-wt (world), us-en, uk-en, jp-jp, tw-tzh. Backend:
-  auto or comma-delimited (bing, brave, duckduckgo, google, mojeek,
-  startpage, yandex, yahoo).
+  comma-delimited engine list; default **yandex,google** (per-backend
+  A/B testing showed yandex/google give the cleanest results, while
+  bing injects off-topic padding). Available engines: bing, brave,
+  duckduckgo, google, grokipedia, mojeek, startpage, yandex, yahoo,
+  wikipedia.
 - `search_news(...)` — news search; `timelimit=d` for headlines.
+  Default backend: bing,yahoo.
 - `search_images(query, max_results, region)` — image URL search.
 - `search_videos(query, max_results, region)` — video search.
 - `search_books(query, max_results)` — book metadata search.
 - `extract_content(url, fmt)` — fetch a page as markdown/plain/rich
   text, capped at 200 KB.
+
+**Response schema (v0.3.0+):** searches return a JSON object, not a
+bare array:
+
+```json
+{
+  "results": [ {"title": "...", "href": "...", "body": "..."} ],
+  "meta": {
+    "n_results": 7,
+    "dropped_empty_or_duplicate": 1,
+    "distinct_domains": 6,
+    "relevance": "ok",
+    "note": ""
+  }
+}
+```
+
+Hollow results (no URL) and exact duplicates are filtered
+server-side. `meta.relevance` is a heuristic — not semantic analysis,
+just survivor count and domain diversity — so `"low"` means "thin or
+low-diversity coverage; treat individual hits with skepticism and
+consider re-querying with an explicit backend."
 
 ## Known quirks & limitations
 
