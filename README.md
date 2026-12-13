@@ -126,8 +126,14 @@ Try one real search in the client to confirm end-to-end behavior.
 - **Japanese queries.** On the `auto` backend, Japanese-language
   queries sometimes return irrelevant results; passing an explicit
   `backend: "google"` fixes it in practice.
-- **Transient search errors** occasionally occur upstream; a retry
-  usually succeeds.
+- **Transient search errors** occasionally occur upstream (notably
+  ddgs 9.8.0's temporary DuckDuckGo client intermittently failing TLS
+  negotiation with "Unsupported protocol version 0x304"). The server
+  auto-retries such failures once with the DuckDuckGo engine excluded,
+  and all execution failures are prefixed with a loud
+  "SEARCH FAILED — DO NOT WRITE RESULTS" banner so calling agents
+  don't fill the gap with invented results. A retry after that is
+  still usually sufficient.
 
 ## Usage policy template
 

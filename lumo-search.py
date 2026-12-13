@@ -52,6 +52,11 @@ DEFAULT_MAX_RESULTS = 10
 EXTRACT_MAX_BYTES = 200_000   # truncate giant pages before the context window
 RATE_LIMIT_COOLDOWN_SECONDS = 30
 SEARCH_HISTORY_LIMIT = 50     # sliding log for debugging burst behaviour
+SEARCH_FAILED_PREFIX = (
+    "SEARCH FAILED — DO NOT WRITE RESULTS FROM THIS RESPONSE. "
+    "Retry or ask the user how to proceed; filling the gap with "
+    "invented results is worse than silence.\n\n"
+)
 
 REGIONS = ["wt-wt", "us-en", "uk-en", "jp-jp", "tw-tzh", "zh-zh"]
 BACKENDS = [
@@ -158,7 +163,27 @@ def _run_search(fn_name: str, query: str, **kwargs):
     try:
         with DDGS(timeout=15) as ddgs:
             fn = getattr(ddgs, fn_name)
-            results = fn(query, **kwargs)
+            try:
+                results = fn(query, **kwargs)
+            except ValueError as exc:
+                # ddgs 9.8.0's temporary duckduckgo client (httpx/h2)
+                # intermittently fails protocol negotiation upstream
+                # ("Unsupported protocol version 0x304" — TLS alert).
+                # Retry once with the duckduckgo engine excluded; the
+                # failure is edge-server-dependent, not environmental.
+                if "Unsupported protocol version" not in str(exc):
+                    raise
+                backend = kwargs.get("backend") or "auto"
+                if backend == "auto" or "duckduckgo" in backend:
+                    engines = [e for e in backend.split(",")
+                               if e and e != "duckduckgo"]
+                    kwargs["backend"] = ", ".join(engines) or \
+                        "brave,bing,google,mojeek,yahoo"
+                    log.info("0x304 on %s; retrying with backend=%s",
+                             fn_name, kwargs["backend"])
+                    results = fn(query, **kwargs)
+                else:
+                    raise
             tracker.record(fn_name, True)
             # Slim each result: keep lightweight fields, drop image/stat
             # blobs so the payload stays lean.
@@ -180,7 +205,8 @@ def _run_search(fn_name: str, query: str, **kwargs):
                 f"{RATE_LIMIT_COOLDOWN_SECONDS}s, then retry with fewer "
                 "concurrent queries. Backing off is the only fix."
             )
-        return None, warn_prefix + f"ddgs error ({type(exc).__name__}): {msg}" + (
+        return None, warn_prefix + SEARCH_FAILED_PREFIX + \
+            f"ddgs error ({type(exc).__name__}): {msg}" + (
             "\n\n" + hint if hint else ""
         )
 
