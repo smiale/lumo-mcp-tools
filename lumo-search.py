@@ -45,7 +45,7 @@ logging.basicConfig(
 log = logging.getLogger("lumo-search")
 
 SERVER_NAME = "lumo-search"
-SERVER_VERSION = "0.2.0"
+SERVER_VERSION = "0.3.0"
 FALLBACK_PROTOCOL_VERSION = "2024-11-05"
 MAX_RESULTS_CAP = 30          # per call; deep dives paginate rather than inflate
 DEFAULT_MAX_RESULTS = 10
@@ -122,9 +122,11 @@ def _clean_timelimit(t):
     return t
 
 
-def _clean_backend(b):
+def _clean_backend(b, default="auto"):
+    # comma-delimited engine names, e.g. "yandex,google". Free string;
+    # ddgs validates upstream and returns its own error if bogus.
     if b is None or b == "":
-        return "auto"
+        return default
     if not isinstance(b, str) or len(b) > 120:
         return None
     names = [x.strip().lower() for x in b.split(",") if x.strip()]
@@ -166,33 +168,73 @@ def _run_search(fn_name: str, query: str, **kwargs):
             try:
                 results = fn(query, **kwargs)
             except ValueError as exc:
-                # ddgs 9.8.0's temporary duckduckgo client (httpx/h2)
-                # intermittently fails protocol negotiation upstream
-                # ("Unsupported protocol version 0x304" — TLS alert).
-                # Retry once with the duckduckgo engine excluded; the
-                # failure is edge-server-dependent, not environmental.
+                # "Unsupported protocol version 0x304" — TLS/HTTP2
+                # negotiation failure, edge-server-dependent and
+                # intermittent. Originally blamed on ddgs 9.8.0's
+                # temporary duckduckgo client, but observed firing on
+                # non-DDG backends too (primp path) — treat it as a
+                # general upstream wobble. Mitigation: one retry with
+                # the backend list rotated, so the failing edge isn't
+                # necessarily hit again.
                 if "Unsupported protocol version" not in str(exc):
                     raise
                 backend = kwargs.get("backend") or "auto"
-                if backend == "auto" or "duckduckgo" in backend:
-                    engines = [e for e in backend.split(",")
-                               if e and e != "duckduckgo"]
-                    kwargs["backend"] = ", ".join(engines) or \
-                        "brave,bing,google,mojeek,yahoo"
-                    log.info("0x304 on %s; retrying with backend=%s",
-                             fn_name, kwargs["backend"])
-                    results = fn(query, **kwargs)
-                else:
-                    raise
+                parts = [e for e in backend.split(",") if e.strip()]
+                rotated = parts[1:] + parts[:1]
+                kwargs["backend"] = ",".join(rotated)
+                log.info("0x304 on %s (backend=%s); retrying with %s",
+                         fn_name, backend, kwargs["backend"])
+                results = fn(query, **kwargs)
             tracker.record(fn_name, True)
             # Slim each result: keep lightweight fields, drop image/stat
             # blobs so the payload stays lean.
             keep = ("title", "href", "url", "body", "date", "source",
                     "published", "description")
+            cap = kwargs.get("max_results", DEFAULT_MAX_RESULTS)
+            slim_all = []
+            for r in (results or [])[: cap * 2]:
+                slim_all.append({k: r[k] for k in keep
+                                 if k in r and r[k] is not None})
+            # Quality gate: drop hollow shells (no URL — they "look like
+            # hits" and poison downstream parsing) and exact duplicates
+            # (one upstream engine returns the same title+URL repeatedly).
             slim = []
-            for r in (results or [])[: kwargs.get("max_results", DEFAULT_MAX_RESULTS)]:
-                slim.append({k: r[k] for k in keep if k in r and r[k] is not None})
-            return warn_prefix + json.dumps(slim, indent=2, ensure_ascii=False), None
+            seen = set()
+            for r in slim_all:
+                url = r.get("href") or r.get("url")
+                if not url:
+                    continue
+                key = (r.get("title", ""), url)
+                if key in seen:
+                    continue
+                seen.add(key)
+                slim.append(r)
+            # Relevance heuristic (count + domain diversity, NOT semantic):
+            # fewer than 5 survivors or fewer than 3 distinct domains
+            # among them means thin/off-topic coverage — callers should
+            # re-query with a different backend or verify each hit.
+            domains = set()
+            for r in slim:
+                u = (r.get("href") or r.get("url") or "")
+                m = u.split("//")[-1].split("/")[0]
+                if m:
+                    domains.add(m.removeprefix("www."))
+            relevance = "low" if (len(slim) < 5 or len(domains) < 3) \
+                else "ok"
+            meta = {
+                "n_results": len(slim),
+                "dropped_empty_or_duplicate": len(slim_all) - len(slim),
+                "distinct_domains": len(domains),
+                "relevance": relevance,
+                "note": (
+                    "Coverage is thin or low-diversity — treat individual "
+                    "hits with skepticism; consider re-querying with an "
+                    "explicit backend." if relevance == "low" else ""
+                ),
+            }
+            payload = {"results": slim[:cap], "meta": meta}
+            return warn_prefix + json.dumps(payload, indent=2,
+                                            ensure_ascii=False), None
     except Exception as exc:
         tracker.record(fn_name, False)
         # RatelimitException subclasses exist but upstream never raises
@@ -452,7 +494,8 @@ def call_tool(name: str, args: dict):
             return None, "backend must be a comma-delimited list of: " + \
                 ", ".join(BACKENDS[1:])
         return _run_search("text", query, max_results=maxr, region=region,
-                           timelimit=tl, backend=backend)
+                           timelimit=tl, backend=_clean_backend(
+                               args.get("backend"), default="yandex,google"))
 
     if name == "search_news":
         query = _clean_query(args.get("query"))
@@ -472,7 +515,8 @@ def call_tool(name: str, args: dict):
             return None, "backend must be a comma-delimited list of: " + \
                 ", ".join(BACKENDS[1:])
         return _run_search("news", query, max_results=maxr, region=region,
-                           timelimit=tl, backend=backend)
+                           timelimit=tl, backend=_clean_backend(
+                               args.get("backend"), default="bing,yahoo"))
 
     if name == "search_images":
         query = _clean_query(args.get("query"))
