@@ -135,6 +135,18 @@ just survivor count and domain diversity — so `"low"` means "thin or
 low-diversity coverage; treat individual hits with skepticism and
 consider re-querying with an explicit backend."
 
+**Engine tagging (v0.5.0+):** every result carries an `engine` field
+and `meta.engine_counts` summarizes the contribution split. Field
+testing showed upstream engine quality rotates — the same engine was
+both the dominant junk source in one session and the only 7/7-relevant
+performer in another. Recommended posture during ranking instability:
+run the query once on the default multi-engine blend, check the
+`engine` tags on the *relevant* results, then pin `backend` to the
+engine that performed and re-query. A single-engine query is also
+immune to one bad engine dominating the interleaved ranking. When
+stability returns, a sensible single-engine default for your query
+type is often discoverable this way.
+
 ## Known quirks & limitations
 
 - **ddgs version notes (as of 9.8.0):** the upstream README documents
