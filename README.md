@@ -133,19 +133,20 @@ Hollow results (no URL) and exact duplicates are filtered
 server-side. `meta.relevance` is a heuristic — not semantic analysis,
 just survivor count and domain diversity — so `"low"` means "thin or
 low-diversity coverage; treat individual hits with skepticism and
-consider re-querying with an explicit backend."
+consider re-querying with an explicit backend." **Response schema
+(v0.3.0+, extended in v0.5.0):** see [CHANGELOG.md](CHANGELOG.md) for
+the full versioned history.
 
-**Engine tagging (v0.5.0+):** every result carries an `engine` field
-and `meta.engine_counts` summarizes the contribution split. Field
-testing showed upstream engine quality rotates — the same engine was
-both the dominant junk source in one session and the only 7/7-relevant
-performer in another. Recommended posture during ranking instability:
-run the query once on the default multi-engine blend, check the
-`engine` tags on the *relevant* results, then pin `backend` to the
-engine that performed and re-query. A single-engine query is also
-immune to one bad engine dominating the interleaved ranking. When
-stability returns, a sensible single-engine default for your query
-type is often discoverable this way.
+**Engine tagging (v0.5.0+) and the pinning posture.** Every result
+carries an `engine` field; `meta.engine_counts` summarizes the
+contribution split. Field testing showed upstream engine quality
+*rotates* — the same engine was the dominant junk source in one
+session and the only 7/7-relevant performer in another, so no
+hard-coded "best engine" survives contact. Recommended workflow
+during ranking instability: query once on the default multi-engine
+blend, check the `engine` tags on the *relevant* results, then pin
+`backend` to the performer and re-query. A single-engine query is
+also immune to one bad engine dominating the interleaved ranking.
 
 ## Known quirks & limitations
 
