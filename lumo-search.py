@@ -48,7 +48,7 @@ logging.basicConfig(
 log = logging.getLogger("lumo-search")
 
 SERVER_NAME = "lumo-search"
-SERVER_VERSION = "0.4.0"
+SERVER_VERSION = "0.5.0"
 FALLBACK_PROTOCOL_VERSION = "2024-11-05"
 MAX_RESULTS_CAP = 30          # per call; deep dives paginate rather than inflate
 DEFAULT_MAX_RESULTS = 10
@@ -183,6 +183,8 @@ def _run_search(fn_name: str, query: str, **kwargs):
             for eng in engines:
                 try:
                     part = fn(query, **{**kwargs, "backend": eng})
+                    for r in (part or []):
+                        r["_ddgs_engine"] = eng
                     results.extend(part or [])
                     engines_ok.append(eng)
                     tracker.record(fn_name, True)
@@ -226,8 +228,13 @@ def _run_search(fn_name: str, query: str, **kwargs):
     cap = kwargs.get("max_results", DEFAULT_MAX_RESULTS)
     slim_all = []
     for r in (results or [])[: cap * 2]:
-        slim_all.append({k: r[k] for k in keep
-                         if k in r and r[k] is not None})
+        item = {k: r[k] for k in keep
+                if k in r and r[k] is not None}
+        # Engine attribution: first engine that served the result.
+        # (A duplicate skipped below still credits the first server.)
+        if "_ddgs_engine" in r:
+            item["engine"] = r["_ddgs_engine"]
+        slim_all.append(item)
     # Quality gate: drop hollow shells (no URL — they "look like
     # hits" and poison downstream parsing) and exact duplicates
     # (one upstream engine returns the same title+URL repeatedly).
@@ -254,6 +261,10 @@ def _run_search(fn_name: str, query: str, **kwargs):
             domains.add(m.removeprefix("www."))
     relevance = "low" if (len(slim) < 5 or len(domains) < 3) \
         else "ok"
+    engine_counts = {}
+    for r in slim:
+        e = r.get("engine", "?")
+        engine_counts[e] = engine_counts.get(e, 0) + 1
     meta = {
         "n_results": len(slim),
         "dropped_empty_or_duplicate": len(slim_all) - len(slim),
@@ -261,6 +272,7 @@ def _run_search(fn_name: str, query: str, **kwargs):
         "relevance": relevance,
         "engines_ok": engines_ok,
         "engines_failed": [f["engine"] for f in engines_failed],
+        "engine_counts": engine_counts,
         "note": (
             "Coverage is thin or low-diversity — treat individual "
             "hits with skepticism; consider re-querying with an "
