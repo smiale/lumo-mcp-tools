@@ -5,6 +5,22 @@ loosely follows [Keep a Changelog](https://keepachangelog.com/);
 versioning is semantic-ish (breaking response-schema changes bump
 the minor version; the server reports its version in `serverInfo`).
 
+## [0.6.0] — 2026-12-14
+
+### Added
+- `extract_content` accepts an optional **`max_bytes`** parameter
+  (1KB-1MB, default 200KB) bounding the *returned text* (post
+  HTML-stripping), so callers can pull a bounded slice of a large
+  page instead of betting on its size.
+- Payload reports the effective `max_bytes` alongside `truncated`.
+- Out-of-range values are rejected with a clear validation message.
+
+### Motivation
+Feature request from field testing: at the fixed 200KB default, one
+large page could flood a caller's context in a single call. The cap
+binds returned text, not the raw download — what floods context is
+the stripped text, not the wire size.
+
 ## [0.5.0] — 2026-12-14
 
 ### Added
