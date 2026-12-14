@@ -48,11 +48,13 @@ logging.basicConfig(
 log = logging.getLogger("lumo-search")
 
 SERVER_NAME = "lumo-search"
-SERVER_VERSION = "0.5.0"
+SERVER_VERSION = "0.6.0"
 FALLBACK_PROTOCOL_VERSION = "2024-11-05"
 MAX_RESULTS_CAP = 30          # per call; deep dives paginate rather than inflate
 DEFAULT_MAX_RESULTS = 10
-EXTRACT_MAX_BYTES = 200_000   # truncate giant pages before the context window
+EXTRACT_MAX_BYTES = 200_000   # default cap; caller can override via max_bytes
+EXTRACT_MIN_BYTES = 1_000     # caller-specified floor
+EXTRACT_HARD_CAP = 1_000_000  # caller-specified ceiling
 RATE_LIMIT_COOLDOWN_SECONDS = 30
 SEARCH_HISTORY_LIMIT = 50     # sliding log for debugging burst behaviour
 SEARCH_FAILED_PREFIX = (
@@ -301,7 +303,7 @@ def _html_to_text(html: str) -> str:
     return "\n".join(ln for ln in lines if ln)
 
 
-def _run_extract(url, fmt):
+def _run_extract(url, fmt, max_bytes=None):
     if not isinstance(url, str) or not url.startswith(("http://", "https://")):
         return None, "url must start with http:// or https://"
     if fmt is None or fmt == "":
@@ -310,6 +312,18 @@ def _run_extract(url, fmt):
         return None, "fmt must be one of: markdown, plain, html"
     if len(url) > 2048:
         return None, "url too long (>2048 chars)"
+
+    # Caller-supplied cap bounds the RETURNED TEXT (post HTML-stripping),
+    # not the raw download — that's what floods a caller's context.
+    if max_bytes is None or max_bytes == "":
+        max_bytes = EXTRACT_MAX_BYTES
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) \
+            or max_bytes < EXTRACT_MIN_BYTES or max_bytes > EXTRACT_HARD_CAP:
+        return None, (
+            f"max_bytes must be an integer between "
+            f"{EXTRACT_MIN_BYTES} and {EXTRACT_HARD_CAP} "
+            f"(default {EXTRACT_MAX_BYTES})"
+        )
 
     # Preferred path: ddgs extract (not present in 9.8.0; auto-used on
     # future upgrades).
@@ -332,13 +346,13 @@ def _run_extract(url, fmt):
             if isinstance(content, bytes):
                 content = content.decode("utf-8", errors="replace")
             truncated = False
-            if content and len(content.encode("utf-8")) > EXTRACT_MAX_BYTES:
-                content = content.encode("utf-8")[:EXTRACT_MAX_BYTES].decode(
+            if content and len(content.encode("utf-8")) > max_bytes:
+                content = content.encode("utf-8")[:max_bytes].decode(
                     "utf-8", errors="ignore"
                 )
                 truncated = True
             payload = {"url": url, "content": content, "truncated": truncated,
-                       "via": "ddgs"}
+                       "max_bytes": max_bytes, "via": "ddgs"}
             return json.dumps(payload, ensure_ascii=False), None
         except Exception:
             pass  # fall through to stdlib path
@@ -356,8 +370,8 @@ def _run_extract(url, fmt):
     )
     try:
         with urllib.request.urlopen(req, timeout=20) as resp:
-            raw = resp.read(EXTRACT_MAX_BYTES * 2)
-            if len(raw) > EXTRACT_MAX_BYTES * 2:
+            raw = resp.read(EXTRACT_HARD_CAP * 2)
+            if len(raw) > EXTRACT_HARD_CAP * 2:
                 truncated_source = True
             else:
                 truncated_source = False
@@ -373,13 +387,13 @@ def _run_extract(url, fmt):
         content = html_text
     else:
         content = _html_to_text(html_text)
-    truncated = truncated_source or len(content.encode("utf-8")) > EXTRACT_MAX_BYTES
-    if len(content.encode("utf-8")) > EXTRACT_MAX_BYTES:
-        content = content.encode("utf-8")[:EXTRACT_MAX_BYTES].decode(
+    truncated = truncated_source or len(content.encode("utf-8")) > max_bytes
+    if len(content.encode("utf-8")) > max_bytes:
+        content = content.encode("utf-8")[:max_bytes].decode(
             "utf-8", errors="ignore"
         )
     payload = {"url": url, "content": content, "truncated": truncated,
-               "via": "stdlib"}
+               "max_bytes": max_bytes, "via": "stdlib"}
     return json.dumps(payload, ensure_ascii=False), None
 
 
@@ -482,9 +496,11 @@ TOOL_DEFINITIONS = [
         "name": "extract_content",
         "description": (
             "Fetch one URL's content as markdown/plain/rich text, capped "
-            "at 200KB. Costs no Tavily credits and no built-in extract "
-            "budget. Use when search snippets are insufficient and the "
-            "page isn't worth a paid credit."
+            "at 200KB by default. Costs no Tavily credits and no built-in "
+            "extract budget. Use when search snippets are insufficient "
+            "and the page isn't worth a paid credit. Optional max_bytes "
+            "(1KB-1MB) bounds the returned text for context economy on "
+            "large pages."
         ),
         "inputSchema": {
             "type": "object",
@@ -494,6 +510,13 @@ TOOL_DEFINITIONS = [
                     "type": "string",
                     "description": "markdown | plain | html(rich)",
                     "enum": ["markdown", "plain", "html"],
+                },
+                "max_bytes": {
+                    "type": "integer",
+                    "description": (
+                        "Bound the returned text (1KB-1MB). Default 200KB. "
+                        "Binds the returned text, not the raw download."
+                    ),
                 },
             },
             "required": ["url"],
@@ -583,7 +606,8 @@ def call_tool(name: str, args: dict):
         return _run_search("books", query, max_results=maxr)
 
     if name == "extract_content":
-        return _run_extract(args.get("url"), args.get("fmt"))
+        return _run_extract(args.get("url"), args.get("fmt"),
+                            args.get("max_bytes"))
 
     return None, f"Unknown tool: {name}"
 
